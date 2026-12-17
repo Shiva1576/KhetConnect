@@ -42,7 +42,4 @@ def get_user(
     return user_service.to_public(target)
 
 
-@router.get("/{user_id}/ratings")
-def get_user_ratings(user_id: uuid.UUID, _: User = Depends(get_current_user)):
-    # Implemented in Stage 3 (Bookings & Ratings)
-    raise HTTPException(501, "Not implemented yet")
+# GET /users/{user_id}/ratings lives in routers/ratings.py (Stage 3).

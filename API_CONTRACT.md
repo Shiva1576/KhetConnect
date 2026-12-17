@@ -1,12 +1,11 @@
 <!-- File: API_CONTRACT.md -->
-# KhetConnect API Contract (v0.3)
+# KhetConnect API Contract (v0.4)
 
 Source of truth for backend and Flutter. Live Swagger UI at `http://localhost:8000/docs`
 (generated from the same schemas in `backend/app/schemas/`). If this file and the
 schemas disagree, fix the disagreement before writing more code.
 
-**Implementation status:** Health, Auth, Users (except `GET /users/{id}/ratings`), Resources and Availability are implemented (Stages 1-2).
-Bookings and Ratings return `501` until Stage 3.
+**Implementation status:** Health, Auth, Users, Resources, Availability, Bookings and Ratings are implemented (Stages 1-3).
 
 ## Conventions
 
@@ -24,9 +23,9 @@ Bookings and Ratings return `501` until Stage 3.
 |------|---------|
 | 400 | Business-rule failure (e.g. invalid/expired OTP) |
 | 401 | Missing/invalid/expired token (response carries `WWW-Authenticate: Bearer`) |
-| 403 | Authenticated but not allowed (not owner, wrong role, incomplete profile) |
+| 403 | Authenticated but not allowed (not owner, wrong role, incomplete profile, not a party to the booking) |
 | 404 | Not found |
-| 409 | Conflict (slot already booked, overlapping slot, invalid status transition, duplicate rating) |
+| 409 | Conflict (slot already booked, overlapping slot, invalid status transition, duplicate request, duplicate rating) |
 | 422 | Validation error |
 | 429 | Too many requests (OTP cooldown / attempts) |
 | 501 | Endpoint declared but not implemented yet |
@@ -40,6 +39,7 @@ Bookings and Ratings return `501` until Stage 3.
   "village": "Shamirpet", "district": "Medchal", "trust_score": 4.5, "rating_count": 12 }
 ```
 `role` is a single enum value; `both` means the user acts as farmer and provider. `name`, `village`, `district` are `null` until set.
+`trust_score` is the average of all ratings received (0 until the first rating), rounded to 2 decimals.
 
 **UserPrivate** = UserPublic plus
 ```json
@@ -73,7 +73,7 @@ Date range is inclusive on both ends.
   "slot": { "...Slot" }, "requester": { "...UserPublic" },
   "counterparty_phone": null }
 ```
-`counterparty_phone` is the *other* party's number and is `null` unless status is `accepted` or `completed`.
+`counterparty_phone` is the *other* party's number (relative to the caller) and is `null` unless status is `accepted` or `completed`.
 
 **Rating**
 ```json
@@ -84,13 +84,17 @@ Date range is inclusive on both ends.
 ## Booking state machine
 
 ```
-pending  -> accepted   (owner)           sets slot.is_booked=true; other pending bookings on that slot auto-rejected
+pending  -> accepted   (owner)                sets slot.is_booked=true; other pending bookings on that slot auto-rejected
 pending  -> rejected   (owner)
 pending  -> cancelled  (requester)
-accepted -> cancelled  (requester or owner)   frees the slot
-accepted -> completed  (owner, on/after slot.start_date)
+accepted -> cancelled  (requester or owner)   frees the slot (is_booked=false)
+accepted -> completed  (requester or owner, on/after slot.start_date)
 ```
-Any other transition returns 409.
+Any other transition returns 409. Several `pending` requests may exist on one slot; only one can be accepted.
+`rejected`, `cancelled` and `completed` are final.
+
+**Concurrency guarantee:** a slot can never have two accepted/completed bookings. Simultaneous accepts are
+serialised by a row lock on the slot; the loser receives `409`. A database unique index enforces the same rule as a safety net.
 
 ---
 
@@ -158,8 +162,8 @@ Response `200`: UserPrivate. Errors: 401; 422.
 Response `200`: UserPublic (no phone number or location). Errors: 401; 404; 422 if not a UUID.
 
 ### GET /users/{user_id}/ratings?limit&offset
-*(Stage 3: currently returns 501.)*
-Response `200`: `{ "items": [Rating], "total": 0, "limit": 20, "offset": 0 }` (newest first).
+Ratings received by that user, newest first.
+Response `200`: `{ "items": [Rating], "total": 2, "limit": 20, "offset": 0 }`. Errors: 401; 404 unknown user; 422.
 
 ## Resources
 
@@ -205,7 +209,7 @@ Errors: 401; 403; 404; 409 if pending/accepted bookings exist.
 
 ## Availability slots
 
-Free date ranges that a provider offers. A slot becomes `is_booked=true` when a booking on it is accepted (Stage 3). Slots of one resource can never overlap.
+Free date ranges that a provider offers. A slot becomes `is_booked=true` when a booking on it is accepted, and `false` again if that accepted booking is cancelled. Slots of one resource can never overlap.
 
 ### POST /resources/{resource_id}/availability
 Owner only.
@@ -224,40 +228,56 @@ Owner only. Response `204`. Errors: 401; 403; 404; 409 if the slot is booked or 
 
 ## Bookings
 
-### POST /bookings
-Request: `{ "resource_id": "uuid", "slot_id": "uuid", "task_description": "Ploughing 2 acres" }`
-Response `201`: Booking (status `pending`).
-Errors: 403 booking own resource / profile incomplete; 404; 409 slot already booked; 422.
+A booking is a request for ONE whole slot of a resource. The requester must have a complete profile.
 
-### GET /bookings?role=requester|owner&status=&limit&offset
-`role=requester` (default) = bookings I made; `role=owner` = requests on my resources.
-Response `200`: `{ "items": [Booking], "total": 0, "limit": 20, "offset": 0 }` (newest first).
+### POST /bookings
+Request: `{ "resource_id": "uuid", "slot_id": "uuid", "task_description": "Ploughing 2 acres" }` (`task_description` optional, max 1000 chars)
+Response `201`: Booking (status `pending`).
+Errors:
+- 401
+- 403: booking your own resource, or profile incomplete
+- 404: resource missing/inactive, or slot missing or not part of that resource
+- 409: slot already booked, or you already have a pending/accepted request for this slot
+- 422: validation error, or the slot has already ended (plain string `detail`)
+
+### GET /bookings/incoming?status=&limit&offset
+Provider view: requests made on MY resources, newest first.
+Response `200`: `{ "items": [Booking], "total": 0, "limit": 20, "offset": 0 }`. `status` filter optional.
+
+### GET /bookings/outgoing?status=&limit&offset
+Requester (farmer) view: bookings I made, newest first. Same response shape as `/incoming`.
 
 ### GET /bookings/{booking_id}
-Response `200`: Booking. Visible only to requester and resource owner (else 403). 404.
+Response `200`: Booking. Visible only to the requester and the resource owner (else 403). Errors: 401; 403; 404.
 
-### POST /bookings/{booking_id}/accept
-Owner only. No body. Response `200`: Booking. 409 on invalid transition.
+### PATCH /bookings/{booking_id}/respond
+Owner only. Request: `{ "action": "accept" }` or `{ "action": "reject" }` (strict body).
+Booking must be `pending`. Accepting locks the slot (`is_booked=true`) and auto-rejects every other pending booking on it.
+Response `200`: Booking. Errors: 401; 403 not the owner; 404; 409 not pending, or slot already booked (a simultaneous accept won); 422 bad action.
 
-### POST /bookings/{booking_id}/reject
-Owner only. No body. Response `200`: Booking.
+### PATCH /bookings/{booking_id}/complete
+Either party (requester or owner). No body. Booking must be `accepted`, and today (Indian Standard Time) must be on or after `slot.start_date`.
+Response `200`: Booking. Errors: 401; 403 not a party; 404; 409 not accepted, or before the slot start date.
 
-### POST /bookings/{booking_id}/cancel
-Requester (while pending/accepted) or owner (while accepted). No body. Response `200`: Booking.
-
-### POST /bookings/{booking_id}/complete
-Owner only, on/after slot start. No body. Response `200`: Booking.
+### PATCH /bookings/{booking_id}/cancel
+No body. Requester while `pending` or `accepted`; owner while `accepted` only (an owner declines a pending request with `respond` → `reject`). Cancelling an accepted booking frees the slot.
+Response `200`: Booking. Errors: 401; 403 not a party; 404; 409 invalid transition.
 
 ## Ratings
 
-### POST /bookings/{booking_id}/ratings
-Request: `{ "score": 5, "comment": "On time, fair price" }` (`score` 1-5)
-Response `201`: Rating. The rated user is automatically the other party.
-Errors: 403 not a party to the booking; 409 booking not completed *or* already rated by you.
-Side effect: recalculates the rated user's `trust_score` and `rating_count`.
+### POST /bookings/{booking_id}/rating
+Request: `{ "score": 5, "comment": "On time, fair price" }` (`score` 1-5 integer; `comment` optional, max 500 chars)
+Response `201`: Rating. The rated user is automatically the other party; each party can rate once per booking.
+Errors: 401; 403 not a party to the booking; 404; 409 booking not completed *or* already rated by you; 422.
+Side effect: the rated user's `trust_score` becomes the average of all ratings received and `rating_count` is updated (row-locked, so concurrent ratings are never lost).
 
 ## Changelog
 
+- **v0.4 (Stage 3):** Bookings and ratings implemented. Replaced `GET /bookings?role=` with `GET /bookings/incoming` and `GET /bookings/outgoing`;
+  replaced `POST /bookings/{id}/accept|reject` with `PATCH /bookings/{id}/respond` (body `{"action": "accept"|"reject"}`);
+  `complete` and `cancel` are now `PATCH`; `complete` may be done by either party (on/after slot start); the rating path is now `POST /bookings/{id}/rating` (singular);
+  `trust_score` is the plain average of received ratings; `GET /users/{id}/ratings` is live; duplicate pending/accepted request by the same user on one slot is 409;
+  owners cannot cancel a pending request (use reject); concurrency guarantees documented.
 - **v0.3 (Stage 2):** Search moved from `GET /resources` to `GET /resources/discover` (`GET /resources` no longer exists); added `PUT /resources/{id}` as an alias of `PATCH`;
   slot endpoints renamed from `/slots` to `/availability`; slot list now defaults to `only_available=false` (booked and free); radius boundary is inclusive;
   `subtype` is normalised on write and on filter; discover hides resources whose owner has role `farmer`; slot start date is checked against the Indian Standard Time date;

@@ -1,6 +1,7 @@
 # File: backend/app/schemas/booking.py
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -14,6 +15,14 @@ class BookingCreate(BaseModel):
     resource_id: uuid.UUID
     slot_id: uuid.UUID
     task_description: str | None = Field(None, max_length=1000)
+
+
+class BookingRespond(BaseModel):
+    """Body of PATCH /bookings/{id}/respond (provider only)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["accept", "reject"]
 
 
 class BookingOut(BaseModel):

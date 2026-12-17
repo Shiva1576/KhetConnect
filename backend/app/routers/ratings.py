@@ -4,24 +4,24 @@ import uuid
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from app.core.errors import not_implemented
 from app.db import get_db
 from app.deps import get_current_user
 from app.models.user import User
 from app.schemas.rating import RatingCreate, RatingListResponse, RatingOut
+from app.services import rating_service
 
 # No router prefix: these paths live under /bookings and /users.
 router = APIRouter(tags=["ratings"])
 
 
-@router.post("/bookings/{booking_id}/ratings", response_model=RatingOut, status_code=201)
+@router.post("/bookings/{booking_id}/rating", response_model=RatingOut, status_code=201)
 def create_rating(
     booking_id: uuid.UUID,
     body: RatingCreate,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    raise not_implemented("ratings.create")
+    return rating_service.create_rating(db, user, booking_id, body)
 
 
 @router.get("/users/{user_id}/ratings", response_model=RatingListResponse)
@@ -32,4 +32,5 @@ def list_user_ratings(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    raise not_implemented("ratings.list_for_user")
+    items, total = rating_service.list_user_ratings(db, user_id, limit, offset)
+    return RatingListResponse(items=items, total=total, limit=limit, offset=offset)
